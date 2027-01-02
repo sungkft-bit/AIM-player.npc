@@ -1,0 +1,2111 @@
+--!strict
+-- VANTA MENU v12 — monochrome interface, redesigned
+-- LocalScript: StarterPlayer > StarterPlayerScripts
+-- Private game use. PC build (mouse/keyboard).
+-- Sidebar tabs + scrollable content panel, ESP (names/health/tracers),
+-- Silent Aim (executor hook) with adjustable zoom-in POV while aiming,
+-- ragdoll-free noclip/fly, ui scale.
+-- v6: fixed ESP/tracer camera going stale after respawn; added Aim POV zoom.
+-- v7: Silent Aim targets NPCs too (360°/omnidirectional, distance-only range).
+-- v8: 50,000-stud aim range, Magic Bullet mode, Target Lock + aim light,
+--     fixed ESP close-range tracer spin/flicker.
+-- v9: Clear/Close now actually undoes everything instead of leaving state
+--     behind — the __namecall hook is unhooked back to the original
+--     function (it was never restored before, so it kept rewriting every
+--     remote call in the game for the rest of the session even with the
+--     menu gone), Noclip's CanCollide changes are tracked per-part and put
+--     back exactly as they were (they were never restored at all before,
+--     which is a very plausible source of "random errors while playing"),
+--     and Lighting/Gravity/WalkSpeed/JumpPower/FOV are reset to defaults.
+--     Also wrapped the entire build in one pcall with an on-screen error
+--     box, so a future failure shows what broke instead of nothing
+--     appearing with no way to tell why.
+-- v10: full visual pass (shared THEME + consistent spacing/radius instead
+--     of mismatched grays and corner radii everywhere), plus the two
+--     specific asks:
+--       • Target Lock ("player selection list") is now a fixed-height
+--         scrollable panel with its own filter box instead of a Frame that
+--         grows taller forever as more players/NPCs show up — it no
+--         longer takes over the whole Combat tab on a busy server.
+--       • ESP's three sub-toggles (Names/Health/Tracers) are now one row
+--         of compact chips under the master toggle instead of three full
+--         stacked rows, so the Visual tab is noticeably shorter.
+-- v11: fixed a real Silent Aim bug — the hook resolved a fresh target on
+--     every single remote call instead of once per frame, so a weapon
+--     firing several remotes in one trigger pull (a shotgun's pellets, a
+--     burst) could have each call land on a different "closest" target if
+--     anything moved a hair in between, i.e. one action visibly spraying
+--     across more than one target. Targets are now resolved exactly once
+--     per rendered frame and every remote call that frame reads the same
+--     cached value. On top of the fix, added an actual opt-in Multi-Target
+--     mode (Combat tab) that deliberately round-robins across up to N
+--     nearby targets instead of always committing to just one — so
+--     hitting several targets "simultaneously" is now a real, controllable
+--     feature rather than an accident. Target Lock rows also show each
+--     player's headshot thumbnail now (NPCs get a plain glyph, since they
+--     have no Roblox avatar) so targets are identifiable at a glance
+--     instead of by reading names. DisplayOrder on both ScreenGuis is now
+--     maxed out so the menu renders above Roblox's own native
+--     Escape/Settings menu instead of being hidden behind it — that is the
+--     one layering knob a LocalScript has; an executor's own app-level
+--     overlay (its floating button, a built-in FOV drag-handle, etc.) is
+--     outside Roblox's GUI tree entirely and isn't reachable from here, so
+--     that one still has to be dragged back from the executor's own UI if
+--     it ends up covering the screen.
+-- v12: added Facing Direction ESP ("Look Vector" / "View Direction" / "Look
+--     Direction" — one feature, three names for the same thing). New
+--     "Facing" chip next to Names/Health/Tracers draws a short line + dot
+--     from each ESP'd player's own screen position out toward where their
+--     HumanoidRootPart is actually facing. That's the one orientation value
+--     every client genuinely receives for every character — a remote
+--     player's camera/view angle itself is never replicated to other
+--     clients by stock Roblox, so there's no way to read another player's
+--     literal view direction unless this specific game syncs it some other
+--     way (an aim-pitch attribute, a custom remote, etc.), which this
+--     script has no way to know about. Independent of the Tracers toggle,
+--     and hidden under the same close-range/off-screen guards as tracers so
+--     it doesn't spin or flicker standing next to someone.
+
+-- ════════════════════════════════════════════════════════════
+-- 1. SERVICES
+-- ════════════════════════════════════════════════════════════
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting         = game:GetService("Lighting")
+local VirtualUser      = game:GetService("VirtualUser")
+local TeleportService  = game:GetService("TeleportService")
+
+local player    = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local camera    = workspace.CurrentCamera
+
+-- ════════════════════════════════════════════════════════════
+-- 2. STATE
+-- ════════════════════════════════════════════════════════════
+local cfg = {
+	speed      = 16,
+	jumpPower  = 50,
+	gravity    = 196.2,
+	noclip     = false,
+	fly        = false,
+	flySpeed   = 50,
+	antiAfk    = true,
+	uiScale    = 1,
+
+	espOn      = false,
+	espNames   = true,
+	espHealth  = true,
+	espTracers = false,
+	espFacing  = false,
+
+	fullbright = false,
+	fov        = 70,
+	soundDebug = false,
+	clockTime  = 14,
+
+	aimOn      = false,
+	aimPart    = "Head",
+	aimPriority = "Closest",
+	aimFov      = 40,
+	aimZoomEnabled = true,
+	aimIncludePlayers = true,
+	aimIncludeNpcs    = true,
+	aimRange          = 50000,
+	aimMultiTarget      = false,
+	aimMultiTargetCount = 3,
+	bodyAimOn           = false,
+
+	magicBulletOn      = false,
+	magicBulletKeyword = "Bullet",
+}
+
+local AIM_PARTS = {"Head", "HumanoidRootPart", "Torso"}
+local AIM_PRIORITIES = {"Closest", "Lowest Health"}
+local NPC_PART_FALLBACKS = {"Head", "HumanoidRootPart", "UpperTorso", "Torso", "LowerTorso"}
+
+local savedPositions: {{name: string, cf: CFrame}} = {}
+
+-- Remembers each part's CanCollide value from before Noclip touched it, so
+-- it can be put back exactly as it was instead of guessing "true" (which
+-- would be wrong for e.g. HumanoidRootPart, which is non-collide by default).
+local noclipOriginalState: {[BasePart]: boolean} = {}
+
+local conns: {RBXScriptConnection} = {}
+local clearMenu: () -> ()
+local function connect(sig: RBXScriptSignal, fn: (...any) -> ()): RBXScriptConnection
+	local c = sig:Connect(fn)
+	table.insert(conns, c)
+	return c
+end
+
+local function getChar(): Model?
+	return player.Character
+end
+local function getHum(): Humanoid?
+	local c = getChar()
+	return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function getRoot(): BasePart?
+	local c = getChar()
+	return c and (c:FindFirstChild("HumanoidRootPart") :: BasePart?)
+end
+
+local function notify(text: string)
+	-- lightweight toast, defined after GUI build (forward decl via closure table)
+	if _G.__vantaNotify then
+		_G.__vantaNotify(text)
+	end
+end
+
+-- v9: "menu doesn't appear" with no console error visible usually means the
+-- build threw partway through and the whole thing silently died. This does
+-- NOT depend on anything built below it, so it can still put an error on
+-- screen even if section 3 never finishes — without this, a thrown error
+-- just kills the script with nothing to see or screenshot.
+local function showEmergencyError(msg: string)
+	pcall(function()
+		warn("[VANTA] build failed: " .. tostring(msg))
+		local g = Instance.new("ScreenGui")
+		g.Name = "VantaEmergencyError"
+		g.ResetOnSpawn = false
+		g.DisplayOrder = 1000
+		g.Parent = playerGui
+		local f = Instance.new("Frame")
+		f.Size = UDim2.new(0, 440, 0, 180)
+		f.Position = UDim2.new(0.5, -220, 0.5, -90)
+		f.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+		f.Parent = g
+		local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 10); corner.Parent = f
+		local stroke = Instance.new("UIStroke"); stroke.Color = Color3.fromRGB(200, 70, 70); stroke.Parent = f
+		local title = Instance.new("TextLabel")
+		title.BackgroundTransparency = 1
+		title.Size = UDim2.new(1, -20, 0, 20)
+		title.Position = UDim2.new(0, 10, 0, 8)
+		title.TextColor3 = Color3.fromRGB(255, 140, 140)
+		title.Font = Enum.Font.GothamBold
+		title.TextSize = 14
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.Text = "VANTA failed to build — screenshot this:"
+		title.Parent = f
+		local body = Instance.new("TextLabel")
+		body.BackgroundTransparency = 1
+		body.Size = UDim2.new(1, -20, 1, -40)
+		body.Position = UDim2.new(0, 10, 0, 30)
+		body.TextColor3 = Color3.fromRGB(255, 190, 190)
+		body.TextWrapped = true
+		body.Font = Enum.Font.Code
+		body.TextSize = 13
+		body.TextXAlignment = Enum.TextXAlignment.Left
+		body.TextYAlignment = Enum.TextYAlignment.Top
+		body.Text = tostring(msg)
+		body.Parent = f
+	end)
+end
+
+-- Everything from here down is wrapped in one pcall: if any single line
+-- throws (a missing executor global, a renamed rig part, anything), the
+-- old script just died silently — no button, no screen, nothing to go on.
+-- Now the real error gets put on screen and printed to console instead.
+local buildOk, buildErr = pcall(function()
+
+-- ════════════════════════════════════════════════════════════
+-- 2.5 THEME — one palette/spacing system used everywhere below instead of
+-- scattered one-off grays and mismatched corner radii
+-- ════════════════════════════════════════════════════════════
+local THEME = {
+	bg            = Color3.fromRGB(12, 12, 12),
+	bgAlt         = Color3.fromRGB(7, 7, 7),
+	card          = Color3.fromRGB(21, 21, 21),
+	cardActive    = Color3.fromRGB(31, 31, 31),
+	sidebarIdle   = Color3.fromRGB(18, 18, 18),
+	sidebarActive = Color3.fromRGB(28, 28, 28),
+	stroke        = Color3.fromRGB(205, 205, 205),
+	accent        = Color3.fromRGB(232, 232, 232),
+	text          = Color3.fromRGB(238, 238, 238),
+	textDim       = Color3.fromRGB(150, 150, 150),
+	textFaint     = Color3.fromRGB(108, 108, 108),
+	track         = Color3.fromRGB(46, 46, 46),
+	off           = Color3.fromRGB(52, 52, 52),
+	danger        = Color3.fromRGB(205, 120, 120),
+}
+local RADIUS_WINDOW = 16
+local RADIUS_CARD   = 10
+local RADIUS_CHIP   = 8
+local PAD           = 10
+
+-- ════════════════════════════════════════════════════════════
+-- 3. GUI ROOT (menu + overlay)
+-- ════════════════════════════════════════════════════════════
+-- DisplayOrder maxed out so the menu renders above Roblox's own CoreGui
+-- (the native Escape/Settings menu included) instead of being covered by
+-- it. This is the one layering knob a LocalScript actually has; an
+-- executor's own app-level overlay (its floating button, a built-in FOV
+-- drag-handle, etc.) lives outside Roblox's GUI tree entirely, so no
+-- ScreenGui setting reaches it — that one has to be dragged/toggled from
+-- the executor's own UI if it ends up on top.
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "VantaMenu"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.DisplayOrder = 2147483647
+screenGui.Parent = playerGui
+
+local overlayGui = Instance.new("ScreenGui")
+overlayGui.Name = "VantaOverlay"
+overlayGui.ResetOnSpawn = false
+overlayGui.IgnoreGuiInset = true
+overlayGui.DisplayOrder = 2147483646
+overlayGui.Parent = playerGui
+
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = screenGui
+
+-- Main window
+local WINDOW_W, WINDOW_H = 540, 480
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H)
+main.Position = UDim2.new(0.5, -WINDOW_W / 2, 0.5, -WINDOW_H / 2)
+main.BackgroundColor3 = THEME.bg
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, RADIUS_WINDOW)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = THEME.stroke
+mainStroke.Thickness = 1.5
+mainStroke.Transparency = 0.5
+mainStroke.Parent = main
+
+-- Title bar
+local TITLE_BAR_H = 46
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, TITLE_BAR_H)
+titleBar.BackgroundColor3 = THEME.bgAlt
+titleBar.BorderSizePixel = 0
+titleBar.Parent = main
+
+local titleBarCorner = Instance.new("UICorner")
+titleBarCorner.CornerRadius = UDim.new(0, RADIUS_WINDOW)
+titleBarCorner.Parent = titleBar
+
+local titleBarPatch = Instance.new("Frame") -- squares off the bottom corners of the title bar
+titleBarPatch.BackgroundColor3 = titleBar.BackgroundColor3
+titleBarPatch.BorderSizePixel = 0
+titleBarPatch.Size = UDim2.new(1, 0, 0, RADIUS_WINDOW)
+titleBarPatch.Position = UDim2.new(0, 0, 1, -RADIUS_WINDOW)
+titleBarPatch.Parent = titleBar
+
+local titleDivider = Instance.new("Frame")
+titleDivider.BackgroundColor3 = THEME.textFaint
+titleDivider.BackgroundTransparency = 0.7
+titleDivider.BorderSizePixel = 0
+titleDivider.Size = UDim2.new(1, 0, 0, 1)
+titleDivider.Position = UDim2.new(0, 0, 1, 0)
+titleDivider.ZIndex = 2
+titleDivider.Parent = titleBar
+
+local titleDot = Instance.new("Frame")
+titleDot.Size = UDim2.new(0, 8, 0, 8)
+titleDot.Position = UDim2.new(0, 14, 0.5, -4)
+titleDot.BackgroundColor3 = THEME.accent
+titleDot.Parent = titleBar
+local titleDotCorner = Instance.new("UICorner"); titleDotCorner.CornerRadius = UDim.new(1, 0); titleDotCorner.Parent = titleDot
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.BackgroundTransparency = 1
+titleLabel.Size = UDim2.new(0, 220, 1, 0)
+titleLabel.Position = UDim2.new(0, 30, 0, 0)
+titleLabel.Text = "VANTA MENU"
+titleLabel.TextColor3 = THEME.text
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 15
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = titleBar
+
+local statsLabel = Instance.new("TextLabel")
+statsLabel.BackgroundTransparency = 1
+statsLabel.Size = UDim2.new(0, 100, 1, 0)
+statsLabel.Position = UDim2.new(1, -240, 0, 0)
+statsLabel.Text = "FPS -- | -- ms"
+statsLabel.TextColor3 = THEME.textFaint
+statsLabel.Font = Enum.Font.Gotham
+statsLabel.TextSize = 11
+statsLabel.TextXAlignment = Enum.TextXAlignment.Right
+statsLabel.Parent = titleBar
+
+local function titleIconButton(text: string, width: number, xOffset: number, danger: boolean?): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, width, 0, 26)
+	btn.Position = UDim2.new(1, xOffset, 0, (TITLE_BAR_H - 26) / 2)
+	btn.BackgroundColor3 = THEME.card
+	btn.Text = text
+	btn.TextColor3 = danger and THEME.danger or THEME.textDim
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.AutoButtonColor = false
+	btn.Parent = titleBar
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 7); c.Parent = btn
+	return btn
+end
+
+local closeBtn     = titleIconButton("X", 26, -36, true)
+local minimizeBtn  = titleIconButton("–", 26, -70)
+local clearBtn     = titleIconButton("CLEAR", 56, -134)
+clearBtn.Name = "ClearMenuButton"
+
+-- Drag (title bar only)
+do
+	local dragging, dragInput, dragStart, startPos = false, nil :: InputObject?, Vector2.new(), main.Position
+	connect(titleBar.InputBegan, function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = Vector2.new(inp.Position.X, inp.Position.Y)
+			startPos = main.Position
+			inp.Changed:Connect(function()
+				if inp.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	connect(titleBar.InputChanged, function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+			dragInput = inp
+		end
+	end)
+	connect(UserInputService.InputChanged, function(inp)
+		if dragging and inp == dragInput then
+			local delta = Vector2.new(inp.Position.X, inp.Position.Y) - dragStart
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+end
+
+-- Toast notifications (top-right, overlay gui)
+do
+	local toastHolder = Instance.new("Frame")
+	toastHolder.BackgroundTransparency = 1
+	toastHolder.Size = UDim2.new(0, 220, 1, 0)
+	toastHolder.Position = UDim2.new(1, -232, 0, 12)
+	toastHolder.Parent = overlayGui
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 6)
+	layout.VerticalAlignment = Enum.VerticalAlignment.Top
+	layout.Parent = toastHolder
+
+	_G.__vantaNotify = function(text: string)
+		local t = Instance.new("TextLabel")
+		t.BackgroundColor3 = THEME.bgAlt
+		t.Size = UDim2.new(1, 0, 0, 32)
+		t.Text = "  " .. text
+		t.TextColor3 = THEME.text
+		t.Font = Enum.Font.Gotham
+		t.TextSize = 12
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		t.Parent = toastHolder
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = t
+		local s = Instance.new("UIStroke"); s.Color = THEME.stroke; s.Transparency = 0.6; s.Parent = t
+		task.delay(2.5, function()
+			if t and t.Parent then t:Destroy() end
+		end)
+	end
+end
+
+-- ════════════════════════════════════════════════════════════
+-- 4. SIDEBAR + CONTENT LAYOUT
+-- ════════════════════════════════════════════════════════════
+local SIDEBAR_WIDTH = 126
+
+local sidebar = Instance.new("Frame")
+sidebar.Size = UDim2.new(0, SIDEBAR_WIDTH, 1, -(TITLE_BAR_H + PAD + 4))
+sidebar.Position = UDim2.new(0, PAD, 0, TITLE_BAR_H + 4)
+sidebar.BackgroundTransparency = 1
+sidebar.Parent = main
+
+local sidebarLayout = Instance.new("UIListLayout")
+sidebarLayout.Padding = UDim.new(0, 6)
+sidebarLayout.Parent = sidebar
+
+local contentWrap = Instance.new("Frame")
+contentWrap.Size = UDim2.new(1, -(SIDEBAR_WIDTH + PAD * 3), 1, -(TITLE_BAR_H + PAD + 4))
+contentWrap.Position = UDim2.new(0, SIDEBAR_WIDTH + PAD * 2, 0, TITLE_BAR_H + 4)
+contentWrap.BackgroundColor3 = THEME.bgAlt
+contentWrap.Parent = main
+local contentWrapCorner = Instance.new("UICorner"); contentWrapCorner.CornerRadius = UDim.new(0, RADIUS_CARD); contentWrapCorner.Parent = contentWrap
+
+local TAB_DEFS = {
+	{key = "move",   name = "Move"},
+	{key = "combat", name = "Combat"},
+	{key = "visual", name = "Visual"},
+	{key = "tp",     name = "Teleport"},
+	{key = "misc",   name = "Misc"},
+}
+
+local tabs: {[string]: ScrollingFrame} = {}
+local tabBtns: {[string]: TextButton} = {}
+local tabAccents: {[string]: Frame} = {}
+local activeKey = "move"
+
+local function switchTab(key: string)
+	activeKey = key
+	for k, f in pairs(tabs) do
+		f.Visible = (k == key)
+	end
+	for k, b in pairs(tabBtns) do
+		local active = (k == key)
+		b.BackgroundColor3 = active and THEME.sidebarActive or THEME.sidebarIdle
+		local lbl = b:FindFirstChildOfClass("TextLabel")
+		if lbl then lbl.TextColor3 = active and THEME.text or THEME.textDim end
+		local accentBar = tabAccents[k]
+		if accentBar then accentBar.BackgroundTransparency = active and 0 or 1 end
+	end
+end
+
+for _, def in ipairs(TAB_DEFS) do
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 38)
+	btn.BackgroundColor3 = THEME.sidebarIdle
+	btn.AutoButtonColor = false
+	btn.Text = ""
+	btn.Parent = sidebar
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = btn
+
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.new(0, 3, 0.6, 0)
+	accentBar.Position = UDim2.new(0, 0, 0.2, 0)
+	accentBar.BackgroundColor3 = THEME.accent
+	accentBar.BackgroundTransparency = 1
+	accentBar.BorderSizePixel = 0
+	accentBar.Parent = btn
+	local abc = Instance.new("UICorner"); abc.CornerRadius = UDim.new(1, 0); abc.Parent = accentBar
+	tabAccents[def.key] = accentBar
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, -24, 1, 0)
+	lbl.Position = UDim2.new(0, 16, 0, 0)
+	lbl.Text = def.name
+	lbl.TextColor3 = THEME.textDim
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = btn
+
+	tabBtns[def.key] = btn
+
+	local frame = Instance.new("ScrollingFrame")
+	frame.Size = UDim2.new(1, -12, 1, -12)
+	frame.Position = UDim2.new(0, 6, 0, 6)
+	frame.BackgroundTransparency = 1
+	frame.BorderSizePixel = 0
+	frame.ScrollBarThickness = 4
+	frame.ScrollBarImageColor3 = THEME.accent
+	frame.CanvasSize = UDim2.new(0, 0, 0, 0)
+	frame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	frame.Visible = false
+	frame.Parent = contentWrap
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 8)
+	layout.Parent = frame
+	local pad = Instance.new("UIPadding")
+	pad.PaddingRight = UDim.new(0, 4)
+	pad.Parent = frame
+
+	tabs[def.key] = frame
+	connect(btn.MouseButton1Click, function() switchTab(def.key) end)
+end
+
+switchTab("move")
+
+-- ════════════════════════════════════════════════════════════
+-- 5. UI COMPONENT HELPERS
+-- ════════════════════════════════════════════════════════════
+local function makeSection(parent: ScrollingFrame, text: string)
+	local holder = Instance.new("Frame")
+	holder.BackgroundTransparency = 1
+	holder.Size = UDim2.new(1, 0, 0, 20)
+	holder.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, 0, 0, 14)
+	lbl.Text = text:upper()
+	lbl.TextColor3 = THEME.textFaint
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 11
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = holder
+
+	local line = Instance.new("Frame")
+	line.BackgroundColor3 = THEME.textFaint
+	line.BackgroundTransparency = 0.78
+	line.BorderSizePixel = 0
+	line.Size = UDim2.new(1, 0, 0, 1)
+	line.Position = UDim2.new(0, 0, 1, -2)
+	line.Parent = holder
+	return holder
+end
+
+local function makeToggle(parent: ScrollingFrame, text: string, default: boolean, onChange: (boolean) -> ())
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 34)
+	row.BackgroundColor3 = THEME.card
+	row.Parent = parent
+	local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, RADIUS_CHIP); corner.Parent = row
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, -52, 1, 0)
+	label.Position = UDim2.new(0, 10, 0, 0)
+	label.Text = text
+	label.TextColor3 = THEME.text
+	label.Font = Enum.Font.Gotham
+	label.TextSize = 13
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = row
+
+	local toggle = Instance.new("TextButton")
+	toggle.Size = UDim2.new(0, 40, 0, 22)
+	toggle.Position = UDim2.new(1, -48, 0.5, -11)
+	toggle.Text = ""
+	toggle.AutoButtonColor = false
+	toggle.BackgroundColor3 = default and THEME.accent or THEME.off
+	toggle.Parent = row
+	local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(1, 0); tc.Parent = toggle
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 18, 0, 18)
+	knob.Position = default and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+	knob.BackgroundColor3 = default and THEME.bg or Color3.new(1, 1, 1)
+	knob.Parent = toggle
+	local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+
+	local state = default
+	connect(toggle.MouseButton1Click, function()
+		state = not state
+		toggle.BackgroundColor3 = state and THEME.accent or THEME.off
+		knob.BackgroundColor3 = state and THEME.bg or Color3.new(1, 1, 1)
+		knob.Position = state and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+		onChange(state)
+	end)
+	return row
+end
+
+-- compact row of equal-width chip toggles, e.g. ESP's Names/Health/Tracers,
+-- so three related on/off options take one row instead of three
+local function makeChipRow(parent: ScrollingFrame, items: {{label: string, default: boolean, onChange: (boolean) -> ()}})
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 30)
+	row.BackgroundTransparency = 1
+	row.Parent = parent
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 6)
+	layout.Parent = row
+
+	local n = #items
+	for _, item in ipairs(items) do
+		local chip = Instance.new("TextButton")
+		chip.Size = UDim2.new(1 / n, -4, 1, 0)
+		chip.BackgroundColor3 = item.default and THEME.cardActive or THEME.card
+		chip.Text = item.label
+		chip.TextColor3 = item.default and THEME.text or THEME.textDim
+		chip.Font = Enum.Font.GothamBold
+		chip.TextSize = 11
+		chip.AutoButtonColor = false
+		chip.Parent = row
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = chip
+		local s = Instance.new("UIStroke"); s.Color = THEME.accent; s.Transparency = item.default and 0.4 or 1; s.Parent = chip
+
+		local state = item.default
+		connect(chip.MouseButton1Click, function()
+			state = not state
+			chip.BackgroundColor3 = state and THEME.cardActive or THEME.card
+			chip.TextColor3 = state and THEME.text or THEME.textDim
+			s.Transparency = state and 0.4 or 1
+			item.onChange(state)
+		end)
+	end
+	return row
+end
+
+local function makeSlider(parent: ScrollingFrame, text: string, min: number, max: number, default: number, onChange: (number) -> ())
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 48)
+	row.BackgroundColor3 = THEME.card
+	row.Parent = parent
+	local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, RADIUS_CHIP); corner.Parent = row
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, -90, 0, 18)
+	label.Position = UDim2.new(0, 10, 0, 4)
+	label.Text = text
+	label.TextColor3 = THEME.text
+	label.Font = Enum.Font.Gotham
+	label.TextSize = 12
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = row
+
+	local valueLbl = Instance.new("TextLabel")
+	valueLbl.BackgroundTransparency = 1
+	valueLbl.AnchorPoint = Vector2.new(1, 0)
+	valueLbl.Size = UDim2.new(0, 80, 0, 18)
+	valueLbl.Position = UDim2.new(1, -10, 0, 4)
+	valueLbl.Text = string.format("%.1f", default)
+	valueLbl.TextColor3 = THEME.textDim
+	valueLbl.Font = Enum.Font.GothamBold
+	valueLbl.TextSize = 12
+	valueLbl.TextXAlignment = Enum.TextXAlignment.Right
+	valueLbl.Parent = row
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, -20, 0, 4)
+	bar.Position = UDim2.new(0, 10, 0, 32)
+	bar.BackgroundColor3 = THEME.track
+	bar.Parent = row
+	local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = bar
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(math.clamp((default - min) / (max - min), 0, 1), 0, 1, 0)
+	fill.BackgroundColor3 = THEME.accent
+	fill.Parent = bar
+	local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
+
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Size = UDim2.new(0, 14, 0, 14)
+	knob.Position = UDim2.new(math.clamp((default - min) / (max - min), 0, 1), 0, 0.5, 0)
+	knob.BackgroundColor3 = Color3.new(1, 1, 1)
+	knob.ZIndex = 2
+	knob.Parent = bar
+	local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+
+	local dragging = false
+	local function setFromX(x: number)
+		local rel = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+		fill.Size = UDim2.new(rel, 0, 1, 0)
+		knob.Position = UDim2.new(rel, 0, 0.5, 0)
+		local val = min + (max - min) * rel
+		valueLbl.Text = string.format("%.1f", val)
+		onChange(val)
+	end
+	connect(bar.InputBegan, function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			setFromX(inp.Position.X)
+		end
+	end)
+	connect(UserInputService.InputChanged, function(inp)
+		if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(inp.Position.X)
+		end
+	end)
+	connect(UserInputService.InputEnded, function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	return row
+end
+
+local function makeButton(parent: ScrollingFrame, text: string, onClick: () -> ())
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.BackgroundColor3 = THEME.card
+	btn.Text = text
+	btn.TextColor3 = THEME.text
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.AutoButtonColor = false
+	btn.Parent = parent
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = btn
+	local s = Instance.new("UIStroke"); s.Color = THEME.stroke; s.Transparency = 0.65; s.Parent = btn
+	connect(btn.MouseButton1Click, onClick)
+	return btn
+end
+
+-- cycle button: click advances through a list of options, calls onChange(option)
+local function makeCycle(parent: ScrollingFrame, text: string, options: {string}, default: string, onChange: (string) -> ())
+	local idx = table.find(options, default) or 1
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 34)
+	row.BackgroundColor3 = THEME.card
+	row.Parent = parent
+	local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, RADIUS_CHIP); corner.Parent = row
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(0.5, -10, 1, 0)
+	label.Position = UDim2.new(0, 10, 0, 0)
+	label.Text = text
+	label.TextColor3 = THEME.text
+	label.Font = Enum.Font.Gotham
+	label.TextSize = 13
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = row
+
+	local valueBtn = Instance.new("TextButton")
+	valueBtn.Size = UDim2.new(0.5, -10, 0, 24)
+	valueBtn.Position = UDim2.new(0.5, 0, 0.5, -12)
+	valueBtn.BackgroundColor3 = THEME.cardActive
+	valueBtn.Text = options[idx] .. "  ⟳"
+	valueBtn.TextColor3 = THEME.accent
+	valueBtn.Font = Enum.Font.GothamBold
+	valueBtn.TextSize = 12
+	valueBtn.AutoButtonColor = false
+	valueBtn.Parent = row
+	local vc = Instance.new("UICorner"); vc.CornerRadius = UDim.new(0, 7); vc.Parent = valueBtn
+
+	connect(valueBtn.MouseButton1Click, function()
+		idx = (idx % #options) + 1
+		valueBtn.Text = options[idx] .. "  ⟳"
+		onChange(options[idx])
+	end)
+	return row
+end
+
+local function makeTextbox(parent: Instance, placeholder: string): TextBox
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, 32)
+	box.BackgroundColor3 = THEME.card
+	box.PlaceholderText = placeholder
+	box.Text = ""
+	box.TextColor3 = THEME.text
+	box.PlaceholderColor3 = THEME.textFaint
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 13
+	box.ClearTextOnFocus = false
+	box.Parent = parent
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = box
+	local pad = Instance.new("UIPadding"); pad.PaddingLeft = UDim.new(0, 10); pad.Parent = box
+	return box
+end
+
+-- ════════════════════════════════════════════════════════════
+-- 6. MOVE TAB
+-- ════════════════════════════════════════════════════════════
+makeSection(tabs.move, "Movement")
+makeSlider(tabs.move, "Speed", 16, 300, cfg.speed, function(v)
+	cfg.speed = v
+	local hum = getHum()
+	if hum then hum.WalkSpeed = v end
+end)
+makeSlider(tabs.move, "Jump Power", 50, 300, cfg.jumpPower, function(v)
+	cfg.jumpPower = v
+	local hum = getHum()
+	if hum then hum.JumpPower = v end
+end)
+makeSlider(tabs.move, "Gravity", 10, 196.2, cfg.gravity, function(v)
+	cfg.gravity = v
+	workspace.Gravity = v
+end)
+
+makeSection(tabs.move, "Traversal")
+makeToggle(tabs.move, "Noclip", false, function(v) cfg.noclip = v end)
+makeToggle(tabs.move, "Fly", false, function(v)
+	cfg.fly = v
+	local root = getRoot()
+	if v and root then
+		local bv = Instance.new("BodyVelocity")
+		bv.Name = "VantaFlyBV"
+		bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+		bv.Velocity = Vector3.zero
+		bv.Parent = root
+		local bg = Instance.new("BodyGyro")
+		bg.Name = "VantaFlyBG"
+		bg.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+		bg.Parent = root
+	elseif root then
+		local bv = root:FindFirstChild("VantaFlyBV")
+		local bg = root:FindFirstChild("VantaFlyBG")
+		if bv then bv:Destroy() end
+		if bg then bg:Destroy() end
+	end
+end)
+makeSlider(tabs.move, "Fly Speed", 10, 300, cfg.flySpeed, function(v) cfg.flySpeed = v end)
+
+makeSection(tabs.move, "Reset")
+makeButton(tabs.move, "Reset Movement Stats", function()
+	cfg.speed, cfg.jumpPower, cfg.gravity = 16, 50, 196.2
+	local hum = getHum()
+	if hum then hum.WalkSpeed, hum.JumpPower = 16, 50 end
+	workspace.Gravity = 196.2
+	notify("Movement stats reset")
+end)
+
+-- ════════════════════════════════════════════════════════════
+-- 7. COMBAT TAB (Silent Aim, Target Lock, Aim POV, Magic Bullet)
+-- ════════════════════════════════════════════════════════════
+makeSection(tabs.combat, "Silent Aim")
+
+-- Background NPC scan: runs on its own timer instead of walking the whole
+-- workspace on every single remote call (the __namecall hook below fires
+-- on every FireServer/InvokeServer in the entire game, not just weapons).
+local npcCache: {Model} = {}
+local npcScanRunning = true
+task.spawn(function()
+	while npcScanRunning do
+		if cfg.aimIncludeNpcs then
+			local list = {}
+			for _, inst in ipairs(workspace:GetDescendants()) do
+				if inst:IsA("Model")
+					and inst ~= getChar()
+					and Players:GetPlayerFromCharacter(inst) == nil
+					and inst:FindFirstChildOfClass("Humanoid")
+				then
+					table.insert(list, inst)
+				end
+			end
+			npcCache = list
+		else
+			npcCache = {}
+		end
+		task.wait(0.5)
+	end
+end)
+
+local function resolveAimPart(model: Model): BasePart?
+	-- prefer the user's chosen part, fall back through common R6/R15 rig
+	-- names so NPCs with a different skeleton than a player character
+	-- still resolve to something
+	local direct = model:FindFirstChild(cfg.aimPart)
+	if direct and direct:IsA("BasePart") then return direct end
+	for _, name in ipairs(NPC_PART_FALLBACKS) do
+		local part = model:FindFirstChild(name)
+		if part and part:IsA("BasePart") then return part end
+	end
+	return nil
+end
+
+-- Target Lock: pin Silent Aim to one specific player/NPC instead of
+-- auto-priority. Stored by reference (Player is stable across respawns;
+-- Model is re-validated below since an NPC can die/despawn).
+local lockedTarget: (Player | Model)? = nil
+
+-- Lit up on whoever Silent Aim is actually resolving to this frame, so the
+-- current target is visible in-world and not just on the menu.
+local aimLight = Instance.new("PointLight")
+aimLight.Name = "VantaAimLight"
+aimLight.Color = Color3.new(1, 1, 1)
+aimLight.Range = 14
+aimLight.Brightness = 6
+aimLight.Shadows = false
+aimLight.Parent = nil
+local currentLitPart: BasePart? = nil
+
+-- Captured when the __namecall hook is installed below, so Clear/Close can
+-- put the original metamethod back instead of leaving the hook permanently
+-- active for the rest of the session (see v9 changelog at the top).
+local originalNamecall: any = nil
+
+-- v11 bugfix: the hook used to call getAimTarget() fresh on every single
+-- FireServer/InvokeServer call. A weapon that fires several remotes in one
+-- frame (a shotgun's pellets, a burst, whatever) could have each individual
+-- call resolve a slightly different "closest" target if anything moved a
+-- hair between calls, so a single trigger pull visibly sprayed across more
+-- than one target instead of committing to one. These are now resolved
+-- exactly once per rendered frame (set in the RenderStepped loop below) and
+-- every remote call within that frame reads the same cached value(s).
+local frameAimTarget: BasePart? = nil
+local frameAimTargets: {BasePart} = {}
+local multiTargetCursor = 0
+
+local function resolveLockedTargetPart(): BasePart?
+	local ref = lockedTarget
+	if not ref then return nil end
+	if ref:IsA("Player") then
+		local p = ref :: Player
+		if p.Character then
+			local hum = p.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				return resolveAimPart(p.Character)
+			end
+		end
+		return nil
+	elseif ref:IsA("Model") then
+		local model = ref :: Model
+		if model.Parent then
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				return resolveAimPart(model)
+			end
+		end
+		return nil
+	end
+	return nil
+end
+
+-- Fully omnidirectional — scores every eligible target by 3D distance (or
+-- health) only. There has never been a camera-facing/cone restriction here;
+-- cfg.aimRange is a plain distance cutoff, not an angle, so raising it is
+-- what actually widens "range" in every direction at once. A locked target
+-- (Target Lock list below) always wins over auto-priority while it's valid.
+local function getAimTarget(): BasePart?
+	local locked = resolveLockedTargetPart()
+	if locked then return locked end
+
+	local myRoot = getRoot()
+	if not myRoot then return nil end
+
+	local bestPart: BasePart? = nil
+	local bestScore = math.huge
+
+	local function consider(hum: Humanoid, model: Model)
+		if hum.Health <= 0 then return end
+		local part = resolveAimPart(model)
+		if not part then return end
+		local dist = (part.Position - myRoot.Position).Magnitude
+		if dist > cfg.aimRange then return end
+		local score = (cfg.aimPriority == "Lowest Health") and hum.Health or dist
+		if score < bestScore then
+			bestScore = score
+			bestPart = part
+		end
+	end
+
+	if cfg.aimIncludePlayers then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= player and p.Character then
+				local hum = p.Character:FindFirstChildOfClass("Humanoid")
+				if hum then consider(hum, p.Character) end
+			end
+		end
+	end
+
+	if cfg.aimIncludeNpcs then
+		for _, model in ipairs(npcCache) do
+			if model.Parent then -- still in the workspace
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				if hum then consider(hum, model) end
+			end
+		end
+	end
+
+	return bestPart
+end
+
+-- Intentional, controllable version of "multiple targets at once": Multi-
+-- Target mode (below) round-robins remote calls across up to maxCount
+-- eligible targets instead of the single closest/lowest-health one, so a
+-- multi-shot action actually spreads across several enemies on purpose
+-- rather than by the accidental per-call flicker this replaces. A locked
+-- Target Lock target, if any, always takes the first slot.
+local function getAimTargets(maxCount: number): {BasePart}
+	local results: {BasePart} = {}
+	local locked = resolveLockedTargetPart()
+	if locked then
+		table.insert(results, locked)
+	end
+
+	local myRoot = getRoot()
+	if not myRoot or maxCount <= #results then return results end
+
+	local candidates: {{part: BasePart, score: number}} = {}
+	local function consider(hum: Humanoid, model: Model)
+		if hum.Health <= 0 then return end
+		local part = resolveAimPart(model)
+		if not part or part == locked then return end
+		local dist = (part.Position - myRoot.Position).Magnitude
+		if dist > cfg.aimRange then return end
+		local score = (cfg.aimPriority == "Lowest Health") and hum.Health or dist
+		table.insert(candidates, {part = part, score = score})
+	end
+
+	if cfg.aimIncludePlayers then
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= player and p.Character then
+				local hum = p.Character:FindFirstChildOfClass("Humanoid")
+				if hum then consider(hum, p.Character) end
+			end
+		end
+	end
+	if cfg.aimIncludeNpcs then
+		for _, model in ipairs(npcCache) do
+			if model.Parent then
+				local hum = model:FindFirstChildOfClass("Humanoid")
+				if hum then consider(hum, model) end
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b) return a.score < b.score end)
+	for _, c in ipairs(candidates) do
+		if #results >= maxCount then break end
+		table.insert(results, c.part)
+	end
+	return results
+end
+
+makeToggle(tabs.combat, "Silent Aim", false, function(v)
+	cfg.aimOn = v
+	notify(v and "Silent Aim: ON" or "Silent Aim: OFF")
+end)
+makeCycle(tabs.combat, "Aim Part", AIM_PARTS, cfg.aimPart, function(opt) cfg.aimPart = opt end)
+makeCycle(tabs.combat, "Priority", AIM_PRIORITIES, cfg.aimPriority, function(opt) cfg.aimPriority = opt end)
+makeChipRow(tabs.combat, {
+	{label = "Players", default = cfg.aimIncludePlayers, onChange = function(v) cfg.aimIncludePlayers = v end},
+	{label = "NPCs", default = cfg.aimIncludeNpcs, onChange = function(v)
+		cfg.aimIncludeNpcs = v
+		if not v then npcCache = {} end
+	end},
+})
+makeSlider(tabs.combat, "Aim Range (360°)", 50, 50000, cfg.aimRange, function(v)
+	cfg.aimRange = v
+end)
+makeToggle(tabs.combat, "Multi-Target Mode", cfg.aimMultiTarget, function(v)
+	cfg.aimMultiTarget = v
+	notify(v and "Multi-Target: ON" or "Multi-Target: OFF")
+end)
+makeSlider(tabs.combat, "Multi-Target Count", 2, 8, cfg.aimMultiTargetCount, function(v)
+	cfg.aimMultiTargetCount = math.floor(v)
+end)
+
+-- Body Aim: unlike Silent Aim (which only rewrites remote-call arguments —
+-- nothing visibly moves), this physically rotates your own character's
+-- HumanoidRootPart to face the current target, same shared range/priority/
+-- Players/NPCs/Target Lock settings above. Useful on its own for any game
+-- whose hit detection, swing direction, or blocking depends on which way
+-- your rig is actually facing rather than your camera — and works whether
+-- or not Silent Aim is also on. Humanoid.AutoRotate is switched off while
+-- this is on so the engine's own movement-facing logic doesn't fight the
+-- manual rotation every step, and switched back on the moment it's off
+-- again (including from Clear/Close — see clearMenu).
+makeToggle(tabs.combat, "Body Aim", false, function(v)
+	cfg.bodyAimOn = v
+	local hum = getHum()
+	if hum then hum.AutoRotate = not v end
+	notify(v and "Body Aim: ON" or "Body Aim: OFF")
+end)
+
+-- Target Lock ("player selection list"): fixed-height scrollable panel with
+-- its own filter box instead of a Frame that grows taller forever as more
+-- players/NPCs appear — on a busy server this used to take over the whole
+-- Combat tab.
+makeSection(tabs.combat, "Target Lock")
+
+local lockFilterText = ""
+local LOCK_LIST_HEIGHT = 144
+
+local lockListHolder = Instance.new("ScrollingFrame")
+lockListHolder.Size = UDim2.new(1, 0, 0, LOCK_LIST_HEIGHT)
+lockListHolder.BackgroundColor3 = THEME.bgAlt
+lockListHolder.BackgroundTransparency = 0.25
+lockListHolder.BorderSizePixel = 0
+lockListHolder.ScrollBarThickness = 4
+lockListHolder.ScrollBarImageColor3 = THEME.accent
+lockListHolder.CanvasSize = UDim2.new(0, 0, 0, 0)
+lockListHolder.AutomaticCanvasSize = Enum.AutomaticSize.Y
+-- parented after the filter box below so it lands under it in the list layout
+
+-- Headshot thumbnails for the Target Lock list ("identification without
+-- needing to read names"). Cached by userId so the list rebuilding on every
+-- filter keystroke / lock toggle doesn't re-fetch the same image — the
+-- fetch itself is async (task.spawn) so it never holds up the rebuild.
+local avatarCache: {[number]: string} = {}
+
+local function refreshLockList()
+	for _, child in ipairs(lockListHolder:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+
+	local function matches(name: string): boolean
+		if lockFilterText == "" then return true end
+		return name:lower():find(lockFilterText, 1, true) ~= nil
+	end
+
+	local function addRow(ref: Player | Model, label: string)
+		if not matches(label) then return end
+		local isLocked = lockedTarget == ref
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.BackgroundColor3 = isLocked and THEME.cardActive or THEME.card
+		row.Parent = lockListHolder
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = row
+
+		local avatarIcon = Instance.new("ImageLabel")
+		avatarIcon.Size = UDim2.new(0, 22, 0, 22)
+		avatarIcon.Position = UDim2.new(0, 8, 0.5, -11)
+		avatarIcon.BackgroundColor3 = THEME.cardActive
+		avatarIcon.BorderSizePixel = 0
+		avatarIcon.ScaleType = Enum.ScaleType.Crop
+		avatarIcon.Image = ""
+		avatarIcon.Parent = row
+		local aic = Instance.new("UICorner"); aic.CornerRadius = UDim.new(1, 0); aic.Parent = avatarIcon
+
+		if ref:IsA("Player") then
+			local userId = (ref :: Player).UserId
+			local cached = avatarCache[userId]
+			if cached then
+				avatarIcon.Image = cached
+			else
+				task.spawn(function()
+					local ok, content = pcall(function()
+						return Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.X100)
+					end)
+					if ok and content and avatarIcon.Parent then
+						avatarCache[userId] = content
+						avatarIcon.Image = content
+					end
+				end)
+			end
+		else
+			-- NPCs have no Roblox avatar — a flat glyph instead of a blank circle
+			local npcGlyph = Instance.new("TextLabel")
+			npcGlyph.BackgroundTransparency = 1
+			npcGlyph.Size = UDim2.new(1, 0, 1, 0)
+			npcGlyph.Text = "N"
+			npcGlyph.Font = Enum.Font.GothamBold
+			npcGlyph.TextColor3 = THEME.textDim
+			npcGlyph.TextScaled = true
+			npcGlyph.Parent = avatarIcon
+		end
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, -92, 1, 0)
+		lbl.Position = UDim2.new(0, 38, 0, 0)
+		lbl.Text = label
+		lbl.TextColor3 = THEME.text
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = row
+
+		local lockBtn = Instance.new("TextButton")
+		lockBtn.Size = UDim2.new(0, 46, 0, 20)
+		lockBtn.Position = UDim2.new(1, -52, 0.5, -10)
+		lockBtn.BackgroundColor3 = isLocked and THEME.accent or THEME.cardActive
+		lockBtn.Text = isLocked and "LOCKED" or "LOCK"
+		lockBtn.TextColor3 = isLocked and THEME.bg or THEME.textDim
+		lockBtn.Font = Enum.Font.GothamBold
+		lockBtn.TextSize = 9
+		lockBtn.AutoButtonColor = false
+		lockBtn.Parent = row
+		local lc = Instance.new("UICorner"); lc.CornerRadius = UDim.new(0, 6); lc.Parent = lockBtn
+		connect(lockBtn.MouseButton1Click, function()
+			lockedTarget = isLocked and nil or ref
+			refreshLockList()
+			notify(lockedTarget and ("Locked: " .. label) or "Target lock cleared")
+		end)
+	end
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			addRow(p, p.Name)
+		end
+	end
+	for _, model in ipairs(npcCache) do
+		if model.Parent then
+			addRow(model, model.Name .. "  (NPC)")
+		end
+	end
+end
+
+local lockFilterBox = makeTextbox(tabs.combat, "Filter by name…")
+connect(lockFilterBox:GetPropertyChangedSignal("Text"), function()
+	lockFilterText = lockFilterBox.Text:lower()
+	refreshLockList()
+end)
+
+lockListHolder.Parent = tabs.combat
+local lockHolderCorner = Instance.new("UICorner"); lockHolderCorner.CornerRadius = UDim.new(0, RADIUS_CHIP); lockHolderCorner.Parent = lockListHolder
+local lockListPad = Instance.new("UIPadding")
+lockListPad.PaddingTop = UDim.new(0, 6)
+lockListPad.PaddingLeft = UDim.new(0, 6)
+lockListPad.PaddingRight = UDim.new(0, 6)
+lockListPad.PaddingBottom = UDim.new(0, 6)
+lockListPad.Parent = lockListHolder
+local lockListLayout = Instance.new("UIListLayout")
+lockListLayout.Padding = UDim.new(0, 5)
+lockListLayout.Parent = lockListHolder
+
+makeButton(tabs.combat, "Refresh Target List", refreshLockList)
+refreshLockList()
+
+makeSection(tabs.combat, "Camera")
+makeSlider(tabs.combat, "Field of View", 1, 170, cfg.fov, function(v)
+	cfg.fov = math.clamp(v, 1, 170)
+	-- not applied directly here: the POV loop below owns FieldOfView every
+	-- frame so it can blend smoothly with the aim-zoom target instead of
+	-- fighting it
+end)
+
+makeSection(tabs.combat, "Aim POV")
+makeToggle(tabs.combat, "Zoom While Aiming", cfg.aimZoomEnabled, function(v)
+	cfg.aimZoomEnabled = v
+end)
+makeSlider(tabs.combat, "Aim Zoom FOV", 10, 100, cfg.aimFov, function(v)
+	cfg.aimFov = math.clamp(v, 10, 100)
+end)
+
+-- hook __namecall (requires executor globals; safe no-op otherwise)
+do
+	local ok, err = pcall(function()
+		local mt = getrawmetatable(game)
+		local orig = mt.__namecall
+		originalNamecall = orig
+		setreadonly(mt, false)
+		mt.__namecall = newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if cfg.aimOn and (method == "FireServer" or method == "InvokeServer") then
+				-- reads the value already resolved for this frame instead of
+				-- rescanning here — see the v11 note above frameAimTarget —
+				-- so every remote call fired within the same frame commits
+				-- to the same target(s) instead of drifting between them
+				local target: BasePart? = nil
+				if cfg.aimMultiTarget and #frameAimTargets > 0 then
+					multiTargetCursor = (multiTargetCursor % #frameAimTargets) + 1
+					target = frameAimTargets[multiTargetCursor]
+				else
+					target = frameAimTarget
+				end
+				if target then
+					local args = {...}
+					for i, v in ipairs(args) do
+						if typeof(v) == "Vector3" then
+							args[i] = target.Position
+						elseif typeof(v) == "CFrame" then
+							args[i] = CFrame.new(target.Position)
+						elseif typeof(v) == "Instance" and v:IsA("BasePart") then
+							args[i] = target
+						end
+					end
+					return orig(self, table.unpack(args))
+				end
+			end
+			return orig(self, ...)
+		end)
+		setreadonly(mt, true)
+	end)
+	if not ok then
+		task.delay(1, function()
+			notify("Silent Aim hook needs an executor (" .. tostring(err) .. ")")
+		end)
+	end
+end
+
+makeSection(tabs.combat, "Magic Bullet")
+makeToggle(tabs.combat, "Magic Bullet Mode", cfg.magicBulletOn, function(v)
+	cfg.magicBulletOn = v
+	notify(v and "Magic Bullet: ON" or "Magic Bullet: OFF")
+end)
+local magicBulletBox = makeTextbox(tabs.combat, "Projectile name contains… (blank = any)")
+magicBulletBox.Text = cfg.magicBulletKeyword
+connect(magicBulletBox.FocusLost, function()
+	cfg.magicBulletKeyword = magicBulletBox.Text
+end)
+
+-- Independent of Silent Aim's toggle — this watches for newly-created
+-- projectile parts and teleport-homes them onto whatever getAimTarget()
+-- currently resolves to (so it also respects Target Lock, range, and the
+-- Players/NPCs toggles above). Every game names its bullet parts
+-- differently, so the keyword box scopes this to your game's actual
+-- projectile name instead of grabbing unrelated unanchored parts.
+local function isProjectileCandidate(inst: Instance): boolean
+	if not inst:IsA("BasePart") then return false end
+	if inst.Anchored then return false end
+	local ownerModel = inst:FindFirstAncestorOfClass("Model")
+	if ownerModel and ownerModel:FindFirstChildOfClass("Humanoid") then return false end -- never grab character/NPC limbs
+	if cfg.magicBulletKeyword ~= "" then
+		return string.find(inst.Name:lower(), cfg.magicBulletKeyword:lower(), 1, true) ~= nil
+	end
+	return true
+end
+
+connect(workspace.DescendantAdded, function(inst)
+	if not cfg.magicBulletOn then return end
+	task.defer(function()
+		if not (inst and inst.Parent) then return end
+		if not isProjectileCandidate(inst) then return end
+		local part = inst :: BasePart
+		local initialTarget = getAimTarget()
+		if not initialTarget then return end
+
+		-- a single teleport is often overwritten a tick later by the
+		-- server or by the part's own travel script, so keep re-snapping
+		-- it onto the (possibly moving) target for a short burst instead
+		-- of setting its CFrame only once
+		local elapsed = 0
+		local homing: RBXScriptConnection
+		homing = RunService.Heartbeat:Connect(function(stepDt)
+			if not cfg.magicBulletOn or not part.Parent then
+				homing:Disconnect()
+				return
+			end
+			local liveTarget = getAimTarget() or initialTarget
+			part.CFrame = CFrame.new(liveTarget.Position)
+			pcall(function() part.AssemblyLinearVelocity = Vector3.zero end)
+			elapsed += stepDt
+			if elapsed > 0.4 then
+				homing:Disconnect()
+			end
+		end)
+	end)
+end)
+
+-- ════════════════════════════════════════════════════════════
+-- 8. VISUAL TAB (ESP, lighting, time of day)
+-- ════════════════════════════════════════════════════════════
+type EspEntry = {highlight: Highlight, billboard: BillboardGui, tracer: Frame, facingLine: Frame, facingHead: Frame}
+local espEntries: {[Player]: EspEntry} = {}
+
+local tracerLayer = Instance.new("Frame")
+tracerLayer.BackgroundTransparency = 1
+tracerLayer.Size = UDim2.new(1, 0, 1, 0)
+tracerLayer.Parent = overlayGui
+
+-- Compact local-player health HUD
+local selfHealthCard = Instance.new("Frame")
+selfHealthCard.Name = "SelfHealthCard"
+selfHealthCard.AnchorPoint = Vector2.new(0, 1)
+selfHealthCard.Position = UDim2.new(0, 18, 1, -18)
+selfHealthCard.Size = UDim2.new(0, 230, 0, 48)
+selfHealthCard.BackgroundColor3 = THEME.bgAlt
+selfHealthCard.BackgroundTransparency = 0.08
+selfHealthCard.BorderSizePixel = 0
+selfHealthCard.Parent = overlayGui
+local selfCardCorner = Instance.new("UICorner")
+selfCardCorner.CornerRadius = UDim.new(0, RADIUS_CARD)
+selfCardCorner.Parent = selfHealthCard
+local selfCardStroke = Instance.new("UIStroke")
+selfCardStroke.Color = THEME.stroke
+selfCardStroke.Transparency = 0.45
+selfCardStroke.Parent = selfHealthCard
+local selfHealthTitle = Instance.new("TextLabel")
+selfHealthTitle.BackgroundTransparency = 1
+selfHealthTitle.Position = UDim2.new(0, 10, 0, 5)
+selfHealthTitle.Size = UDim2.new(1, -20, 0, 15)
+selfHealthTitle.Font = Enum.Font.GothamBold
+selfHealthTitle.Text = "YOU  •  HEALTH"
+selfHealthTitle.TextColor3 = THEME.textDim
+selfHealthTitle.TextSize = 10
+selfHealthTitle.TextXAlignment = Enum.TextXAlignment.Left
+selfHealthTitle.Parent = selfHealthCard
+local selfHealthValue = Instance.new("TextLabel")
+selfHealthValue.BackgroundTransparency = 1
+selfHealthValue.AnchorPoint = Vector2.new(1, 0)
+selfHealthValue.Position = UDim2.new(1, -10, 0, 5)
+selfHealthValue.Size = UDim2.new(0, 70, 0, 15)
+selfHealthValue.Font = Enum.Font.GothamBold
+selfHealthValue.Text = "100 / 100"
+selfHealthValue.TextColor3 = THEME.text
+selfHealthValue.TextSize = 10
+selfHealthValue.TextXAlignment = Enum.TextXAlignment.Right
+selfHealthValue.Parent = selfHealthCard
+local selfHealthTrack = Instance.new("Frame")
+selfHealthTrack.Position = UDim2.new(0, 10, 0, 27)
+selfHealthTrack.Size = UDim2.new(1, -20, 0, 10)
+selfHealthTrack.BackgroundColor3 = THEME.track
+selfHealthTrack.BorderSizePixel = 0
+selfHealthTrack.Parent = selfHealthCard
+local selfTrackCorner = Instance.new("UICorner")
+selfTrackCorner.CornerRadius = UDim.new(1, 0)
+selfTrackCorner.Parent = selfHealthTrack
+local selfHealthFill = Instance.new("Frame")
+selfHealthFill.Size = UDim2.new(1, 0, 1, 0)
+selfHealthFill.BackgroundColor3 = THEME.accent
+selfHealthFill.BorderSizePixel = 0
+selfHealthFill.Parent = selfHealthTrack
+local selfFillCorner = Instance.new("UICorner")
+selfFillCorner.CornerRadius = UDim.new(1, 0)
+selfFillCorner.Parent = selfHealthFill
+
+local function buildEspFor(p: Player)
+	if p == player or espEntries[p] or not p.Character then return end
+	local char = p.Character
+	local hl = Instance.new("Highlight")
+	hl.FillColor = THEME.textDim
+	hl.OutlineColor = Color3.new(1, 1, 1)
+	hl.FillTransparency = 0.55
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Parent = char
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Size = UDim2.new(0, 164, 0, 52)
+	billboard.StudsOffset = Vector3.new(0, 2.8, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Adornee = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+	billboard.Parent = char
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, 0, 1, 0)
+	lbl.TextColor3 = Color3.new(1, 1, 1)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 13
+	lbl.TextStrokeTransparency = 0.3
+	lbl.Text = p.Name
+	lbl.Size = UDim2.new(1, 0, 0, 22)
+	lbl.Position = UDim2.new(0, 0, 0, 0)
+	lbl.Parent = billboard
+
+	local healthTrack = Instance.new("Frame")
+	healthTrack.Name = "HealthTrack"
+	healthTrack.Position = UDim2.new(0, 13, 0, 27)
+	healthTrack.Size = UDim2.new(1, -26, 0, 7)
+	healthTrack.BackgroundColor3 = THEME.track
+	healthTrack.BorderSizePixel = 0
+	healthTrack.Parent = billboard
+	local healthTrackCorner = Instance.new("UICorner")
+	healthTrackCorner.CornerRadius = UDim.new(1, 0)
+	healthTrackCorner.Parent = healthTrack
+	local healthFill = Instance.new("Frame")
+	healthFill.Name = "HealthFill"
+	healthFill.Size = UDim2.new(1, 0, 1, 0)
+	healthFill.BackgroundColor3 = THEME.accent
+	healthFill.BorderSizePixel = 0
+	healthFill.Parent = healthTrack
+	local healthFillCorner = Instance.new("UICorner")
+	healthFillCorner.CornerRadius = UDim.new(1, 0)
+	healthFillCorner.Parent = healthFill
+
+	local tracer = Instance.new("Frame")
+	tracer.AnchorPoint = Vector2.new(0, 0.5)
+	tracer.BackgroundColor3 = THEME.textDim
+	tracer.BorderSizePixel = 0
+	tracer.Visible = false
+	tracer.Parent = tracerLayer
+
+	-- Facing/Look/View Direction ESP: a short indicator drawn from each
+	-- target's own screen position pointing the way their body (and thus
+	-- their camera, for a normal third-person rig) is actually facing —
+	-- HumanoidRootPart.CFrame.LookVector is the one orientation value every
+	-- client actually receives for every character, so it's what this reads
+	-- regardless of the game's own aim-replication setup.
+	local facingLine = Instance.new("Frame")
+	facingLine.AnchorPoint = Vector2.new(0, 0.5)
+	facingLine.BackgroundColor3 = THEME.accent
+	facingLine.BorderSizePixel = 0
+	facingLine.Visible = false
+	facingLine.Parent = tracerLayer
+
+	local facingHead = Instance.new("Frame")
+	facingHead.AnchorPoint = Vector2.new(0.5, 0.5)
+	facingHead.Size = UDim2.new(0, 6, 0, 6)
+	facingHead.BackgroundColor3 = THEME.accent
+	facingHead.BorderSizePixel = 0
+	facingHead.Visible = false
+	facingHead.Parent = tracerLayer
+	local fhc = Instance.new("UICorner"); fhc.CornerRadius = UDim.new(1, 0); fhc.Parent = facingHead
+
+	espEntries[p] = {highlight = hl, billboard = billboard, tracer = tracer, facingLine = facingLine, facingHead = facingHead}
+end
+
+local function teardownEspFor(p: Player)
+	local e = espEntries[p]
+	if e then
+		if e.highlight then e.highlight:Destroy() end
+		if e.billboard then e.billboard:Destroy() end
+		if e.tracer then e.tracer:Destroy() end
+		if e.facingLine then e.facingLine:Destroy() end
+		if e.facingHead then e.facingHead:Destroy() end
+		espEntries[p] = nil
+	end
+end
+
+local clearSoundPreviews: () -> ()
+
+clearMenu = function()
+	cfg.fly = false
+	cfg.noclip = false
+	cfg.espOn = false
+	cfg.soundDebug = false
+	cfg.magicBulletOn = false
+	cfg.aimOn = false
+	cfg.bodyAimOn = false
+	npcScanRunning = false
+	lockedTarget = nil
+	if aimLight then aimLight:Destroy() end
+	clearSoundPreviews()
+
+	-- undo the __namecall hook completely instead of leaving it installed
+	-- forever: with the menu destroyed there would be no way to turn it
+	-- back off, and it intercepts EVERY remote call in the game, not just
+	-- weapon fire, so leaving it active silently rewrites unrelated remote
+	-- arguments for the rest of the session
+	if originalNamecall then
+		pcall(function()
+			local mt = getrawmetatable(game)
+			setreadonly(mt, false)
+			mt.__namecall = originalNamecall
+			setreadonly(mt, true)
+		end)
+		originalNamecall = nil
+	end
+
+	-- undo noclip completely: the Stepped loop only ever forced
+	-- CanCollide to false and had no path that ever set it back once that
+	-- same loop got disconnected a few lines below, so touched parts
+	-- stayed permanently non-collidable (falling through floors, other
+	-- scripts not getting Touched events they expect, etc.)
+	for part, wasCollidable in pairs(noclipOriginalState) do
+		if part and part.Parent then
+			pcall(function() part.CanCollide = wasCollidable end)
+		end
+	end
+	table.clear(noclipOriginalState)
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		teardownEspFor(p)
+		local char = p.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root then
+			local bv = root:FindFirstChild("VantaFlyBV")
+			local bg = root:FindFirstChild("VantaFlyBG")
+			if bv then bv:Destroy() end
+			if bg then bg:Destroy() end
+		end
+	end
+
+	-- put back every shared service this script could have changed, so
+	-- nothing is left altered once the menu is gone
+	pcall(function()
+		local hum = getHum()
+		if hum then
+			hum.WalkSpeed = 16
+			hum.JumpPower = 50
+			hum.AutoRotate = true -- Body Aim turns this off; never leave the rig stuck facing whatever it last aimed at
+		end
+		workspace.Gravity = 196.2
+		Lighting.Brightness = 1
+		Lighting.ClockTime = 14
+		Lighting.GlobalShadows = true
+		Lighting.FogEnd = 100000
+		local cam = workspace.CurrentCamera
+		if cam then cam.FieldOfView = 70 end
+	end)
+
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	_G.__vantaNotify = nil
+	if screenGui then screenGui:Destroy() end
+	if overlayGui then overlayGui:Destroy() end
+end
+
+local function applyEsp(enabled: boolean)
+	cfg.espOn = enabled
+	if enabled then
+		for _, p in ipairs(Players:GetPlayers()) do
+			buildEspFor(p)
+		end
+	else
+		for p, _ in pairs(espEntries) do
+			teardownEspFor(p)
+		end
+	end
+end
+
+makeSection(tabs.visual, "ESP")
+makeToggle(tabs.visual, "ESP Enabled", false, applyEsp)
+makeChipRow(tabs.visual, {
+	{label = "Names", default = true, onChange = function(v) cfg.espNames = v end},
+	{label = "Health", default = true, onChange = function(v) cfg.espHealth = v end},
+	{label = "Tracers", default = false, onChange = function(v) cfg.espTracers = v end},
+	{label = "Facing", default = false, onChange = function(v) cfg.espFacing = v end},
+})
+
+makeSection(tabs.visual, "World")
+makeToggle(tabs.visual, "Fullbright", false, function(v)
+	cfg.fullbright = v
+	if v then
+		Lighting.Brightness = 2
+		Lighting.FogEnd = 1e8
+		Lighting.GlobalShadows = false
+	else
+		Lighting.Brightness = 1
+		Lighting.GlobalShadows = true
+	end
+end)
+makeSlider(tabs.visual, "Time of Day", 0, 24, cfg.clockTime, function(v)
+	cfg.clockTime = v
+	Lighting.ClockTime = v
+end)
+makeButton(tabs.visual, "Reset Lighting", function()
+	Lighting.Brightness = 1
+	Lighting.ClockTime = 14
+	Lighting.GlobalShadows = true
+	Lighting.FogEnd = 100000
+	notify("Lighting reset")
+end)
+
+-- Studio-only world-audio range preview. Intentionally ignores player characters.
+makeSection(tabs.visual, "World Audio Debug (Studio only)")
+local soundAdornments: {[Sound]: SphereHandleAdornment} = {}
+local function getWorldSoundEmitter(sound: Sound): BasePart?
+	local node = sound.Parent
+	if node and node:IsA("Attachment") then node = node.Parent end
+	if not node or not node:IsA("BasePart") then return nil end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character and node:IsDescendantOf(p.Character) then return nil end
+	end
+	return node
+end
+clearSoundPreviews = function()
+	for sound, adornment in pairs(soundAdornments) do
+		if adornment then adornment:Destroy() end
+		soundAdornments[sound] = nil
+	end
+end
+local function refreshSoundPreview(sound: Sound)
+	local existing = soundAdornments[sound]
+	if existing then existing:Destroy(); soundAdornments[sound] = nil end
+	if not cfg.soundDebug or not RunService:IsStudio() or not sound:IsDescendantOf(workspace) then return end
+	local emitter = getWorldSoundEmitter(sound)
+	if not emitter then return end
+	local radius = math.max(1, sound.RollOffMaxDistance)
+	local adornment = Instance.new("SphereHandleAdornment")
+	adornment.Name = "VantaWorldSoundRange"
+	adornment.Adornee = emitter
+	adornment.Radius = radius
+	adornment.Color3 = THEME.textDim
+	adornment.Transparency = 0.88
+	adornment.AlwaysOnTop = false
+	adornment.ZIndex = 1
+	adornment.Parent = emitter
+	soundAdornments[sound] = adornment
+end
+makeToggle(tabs.visual, "Show world sound ranges", false, function(v)
+	if v and not RunService:IsStudio() then
+		cfg.soundDebug = false
+		notify("Audio range preview is available in Studio only")
+		return
+	end
+	cfg.soundDebug = v
+	if not v then clearSoundPreviews() else
+		for _, item in ipairs(workspace:GetDescendants()) do
+			if item:IsA("Sound") then refreshSoundPreview(item) end
+		end
+	end
+end)
+connect(workspace.DescendantAdded, function(item)
+	if item:IsA("Sound") and cfg.soundDebug then refreshSoundPreview(item) end
+end)
+connect(workspace.DescendantRemoving, function(item)
+	if item:IsA("Sound") then
+		local adornment = soundAdornments[item]
+		if adornment then adornment:Destroy() end
+		soundAdornments[item] = nil
+	end
+end)
+
+-- ════════════════════════════════════════════════════════════
+-- 9. TELEPORT TAB
+-- ════════════════════════════════════════════════════════════
+makeSection(tabs.tp, "Quick Teleport")
+local coordBox = makeTextbox(tabs.tp, "x, y, z")
+makeButton(tabs.tp, "Go to Coordinates", function()
+	local parts = {}
+	for n in coordBox.Text:gmatch("[^,]+") do
+		table.insert(parts, tonumber((n:gsub("%s+", ""))))
+	end
+	local root = getRoot()
+	if root and parts[1] and parts[2] and parts[3] then
+		root.CFrame = CFrame.new(parts[1], parts[2], parts[3])
+		notify("Teleported")
+	else
+		notify("Invalid coordinates")
+	end
+end)
+
+makeSection(tabs.tp, "Saved Positions")
+local savedListHolder = Instance.new("Frame")
+savedListHolder.Size = UDim2.new(1, 0, 0, 0)
+savedListHolder.AutomaticSize = Enum.AutomaticSize.Y
+savedListHolder.BackgroundTransparency = 1
+savedListHolder.Parent = tabs.tp
+local savedListLayout = Instance.new("UIListLayout")
+savedListLayout.Padding = UDim.new(0, 6)
+savedListLayout.Parent = savedListHolder
+
+local function refreshSavedList()
+	for _, child in ipairs(savedListHolder:GetChildren()) do
+		if child:IsA("Frame") then child:Destroy() end
+	end
+	for i, entry in ipairs(savedPositions) do
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.BackgroundColor3 = THEME.card
+		row.Parent = savedListHolder
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, RADIUS_CHIP); c.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.BackgroundTransparency = 1
+		lbl.Size = UDim2.new(1, -86, 1, 0)
+		lbl.Position = UDim2.new(0, 10, 0, 0)
+		lbl.Text = entry.name
+		lbl.TextColor3 = THEME.text
+		lbl.Font = Enum.Font.Gotham
+		lbl.TextSize = 13
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = row
+
+		local goBtn = Instance.new("TextButton")
+		goBtn.Size = UDim2.new(0, 36, 0, 24)
+		goBtn.Position = UDim2.new(1, -80, 0.5, -12)
+		goBtn.BackgroundColor3 = THEME.accent
+		goBtn.Text = "GO"
+		goBtn.TextColor3 = THEME.bg
+		goBtn.Font = Enum.Font.GothamBold
+		goBtn.TextSize = 11
+		goBtn.AutoButtonColor = false
+		goBtn.Parent = row
+		local gc = Instance.new("UICorner"); gc.CornerRadius = UDim.new(0, 6); gc.Parent = goBtn
+		connect(goBtn.MouseButton1Click, function()
+			local root = getRoot()
+			if root then root.CFrame = entry.cf; notify("Teleported to " .. entry.name) end
+		end)
+
+		local delBtn = Instance.new("TextButton")
+		delBtn.Size = UDim2.new(0, 36, 0, 24)
+		delBtn.Position = UDim2.new(1, -38, 0.5, -12)
+		delBtn.BackgroundColor3 = THEME.cardActive
+		delBtn.Text = "DEL"
+		delBtn.TextColor3 = THEME.textDim
+		delBtn.Font = Enum.Font.GothamBold
+		delBtn.TextSize = 11
+		delBtn.AutoButtonColor = false
+		delBtn.Parent = row
+		local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(0, 6); dc.Parent = delBtn
+		connect(delBtn.MouseButton1Click, function()
+			table.remove(savedPositions, i)
+			refreshSavedList()
+		end)
+	end
+end
+
+makeButton(tabs.tp, "+ Save Current Position", function()
+	local root = getRoot()
+	if root then
+		table.insert(savedPositions, {name = "Spot " .. (#savedPositions + 1), cf = root.CFrame})
+		refreshSavedList()
+		notify("Position saved")
+	end
+end)
+
+-- ════════════════════════════════════════════════════════════
+-- 10. MISC TAB
+-- ════════════════════════════════════════════════════════════
+makeSection(tabs.misc, "Automation")
+makeToggle(tabs.misc, "Anti-AFK", true, function(v) cfg.antiAfk = v end)
+
+makeSection(tabs.misc, "Interface")
+makeSlider(tabs.misc, "UI Scale", 0.7, 1.3, cfg.uiScale, function(v)
+	cfg.uiScale = v
+	uiScale.Scale = v
+end)
+local menuKeyLabel = Instance.new("TextLabel")
+menuKeyLabel.BackgroundTransparency = 1
+menuKeyLabel.Size = UDim2.new(1, 0, 0, 18)
+menuKeyLabel.Text = "Toggle menu: RightShift"
+menuKeyLabel.TextColor3 = THEME.textFaint
+menuKeyLabel.Font = Enum.Font.Gotham
+menuKeyLabel.TextSize = 12
+menuKeyLabel.TextXAlignment = Enum.TextXAlignment.Left
+menuKeyLabel.Parent = tabs.misc
+
+makeSection(tabs.misc, "Session")
+makeButton(tabs.misc, "Rejoin Server", function()
+	pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
+end)
+makeButton(tabs.misc, "CLEAR MENU  •  REMOVE ALL UI", clearMenu)
+
+-- ════════════════════════════════════════════════════════════
+-- 11. RUNTIME LOOPS
+-- ════════════════════════════════════════════════════════════
+connect(RunService.Stepped, function()
+	local c = getChar()
+	if not c then return end
+	if cfg.noclip then
+		for _, part in ipairs(c:GetDescendants()) do
+			if part:IsA("BasePart") then
+				if noclipOriginalState[part] == nil then
+					noclipOriginalState[part] = part.CanCollide
+				end
+				if part.CanCollide then
+					part.CanCollide = false
+				end
+			end
+		end
+	elseif next(noclipOriginalState) ~= nil then
+		-- Noclip was just switched off: put every part it touched back to
+		-- its own original CanCollide value (not a blanket "true" — parts
+		-- like HumanoidRootPart are non-collide by default) instead of
+		-- leaving them permanently non-collidable.
+		for part, wasCollidable in pairs(noclipOriginalState) do
+			if part and part.Parent then
+				part.CanCollide = wasCollidable
+			end
+		end
+		table.clear(noclipOriginalState)
+	end
+
+	-- Body Aim: rotate the root part to face the current target on the
+	-- horizontal plane only (target's Y swapped for the root's own Y) so
+	-- the character turns to face them without tipping forward/backward.
+	if cfg.bodyAimOn then
+		local root = getRoot()
+		local target = frameAimTarget
+		if root and target then
+			local facePos = Vector3.new(target.Position.X, root.Position.Y, target.Position.Z)
+			if (facePos - root.Position).Magnitude > 0.5 then
+				root.CFrame = CFrame.new(root.Position, facePos)
+			end
+		end
+	end
+end)
+
+connect(RunService.RenderStepped, function(dt)
+	-- Re-fetch every frame: CurrentCamera is swapped for a new Camera
+	-- instance on respawn (and some camera-type changes). The old code
+	-- cached this once at script start, so after a respawn ESP's
+	-- WorldToViewportPoint math and ViewportSize kept reading a dead
+	-- camera — tracers quietly stopped tracking. Falling back to the
+	-- previous value only guards the rare single frame where
+	-- CurrentCamera is transiently nil.
+	camera = workspace.CurrentCamera or camera
+
+	-- Resolved exactly once per frame (see the v11 note above
+	-- frameAimTarget's declaration) so the __namecall hook and the aim
+	-- light below always agree on the same target(s) for this frame
+	-- instead of each re-scanning and possibly landing on something
+	-- slightly different. Kept resolved whenever EITHER Silent Aim or Body
+	-- Aim is on — Body Aim has its own toggle and needs a target even with
+	-- Silent Aim off.
+	if cfg.aimOn or cfg.bodyAimOn then
+		frameAimTarget = getAimTarget()
+		frameAimTargets = (cfg.aimOn and cfg.aimMultiTarget) and getAimTargets(math.max(1, cfg.aimMultiTargetCount)) or {}
+	else
+		frameAimTarget = nil
+		frameAimTargets = {}
+	end
+
+	local localHum = getHum()
+	if localHum and localHum.MaxHealth > 0 then
+		local ratio = math.clamp(localHum.Health / localHum.MaxHealth, 0, 1)
+		selfHealthValue.Text = string.format("%d / %d", math.floor(localHum.Health), math.floor(localHum.MaxHealth))
+		selfHealthFill.Size = UDim2.new(ratio, 0, 1, 0)
+		selfHealthFill.BackgroundColor3 = ratio > 0.6 and THEME.accent or (ratio > 0.3 and THEME.textDim or THEME.danger)
+	end
+
+	-- Aim POV: ease the camera toward a tighter FOV while Silent Aim is
+	-- engaged, and back to the base FOV the instant it's off.
+	if camera then
+		local targetFov = (cfg.aimOn and cfg.aimZoomEnabled) and cfg.aimFov or cfg.fov
+		camera.FieldOfView += (targetFov - camera.FieldOfView) * math.clamp(dt * 12, 0, 1)
+	end
+
+	-- Aim target indicator: light up whoever is actually being resolved
+	-- right now (Target Lock wins over auto-priority inside getAimTarget),
+	-- so the current target is visible in-world — for Silent Aim, Body
+	-- Aim, or both at once.
+	if cfg.aimOn or cfg.bodyAimOn then
+		local activePart = frameAimTarget
+		if activePart ~= currentLitPart then
+			aimLight.Parent = activePart
+			currentLitPart = activePart
+		end
+	elseif currentLitPart ~= nil then
+		aimLight.Parent = nil
+		currentLitPart = nil
+	end
+
+	-- Fly
+	if cfg.fly then
+		local root = getRoot()
+		local hum = getHum()
+		if root then
+			local bv = root:FindFirstChild("VantaFlyBV") :: BodyVelocity?
+			local bg = root:FindFirstChild("VantaFlyBG") :: BodyGyro?
+			if bv and bg then
+				local look = camera and camera.CFrame.LookVector or Vector3.new(0, 0, -1)
+				local flat = Vector3.new(look.X, 0, look.Z)
+				if flat.Magnitude > 0.01 then flat = flat.Unit end
+				local moveVec = (hum and hum.MoveDirection.Magnitude > 0.05) and hum.MoveDirection or Vector3.zero
+				local side = Vector3.new(flat.Z, 0, -flat.X)
+				local dir = (moveVec.Magnitude > 0.05) and (flat * -moveVec.Z + side * moveVec.X) or Vector3.zero
+				bv.Velocity = dir * cfg.flySpeed
+				bg.CFrame = CFrame.new(Vector3.zero, flat)
+			end
+		end
+	end
+
+	-- ESP updates (billboards + tracers)
+	if cfg.espOn and camera then
+		local viewportSize = camera.ViewportSize
+		local origin = Vector2.new(viewportSize.X / 2, viewportSize.Y)
+		for p, entry in pairs(espEntries) do
+			if p.Character then
+				local hum = p.Character:FindFirstChildOfClass("Humanoid")
+				local root = p.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
+				-- world-space distance from the camera to the target: used
+				-- below to hide the billboard/tracer when standing right
+				-- next to (or inside) the target instead of letting them
+				-- flicker/spin
+				local camDist = root and (root.Position - camera.CFrame.Position).Magnitude or math.huge
+
+				entry.billboard.Enabled = (cfg.espNames or cfg.espHealth) and camDist > 2.5
+				local lbl = entry.billboard:FindFirstChildOfClass("TextLabel")
+				if lbl then
+					lbl.Visible = cfg.espNames
+					lbl.Text = cfg.espNames and p.Name or ""
+				end
+				local healthTrack = entry.billboard:FindFirstChild("HealthTrack")
+				local healthFill = healthTrack and healthTrack:FindFirstChild("HealthFill")
+				if healthTrack and healthFill then
+					healthTrack.Visible = cfg.espHealth and hum ~= nil
+					if hum and hum.MaxHealth > 0 then
+						local ratio = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+						healthFill.Size = UDim2.new(ratio, 0, 1, 0)
+						healthFill.BackgroundColor3 = ratio > 0.6 and THEME.accent or (ratio > 0.3 and THEME.textDim or THEME.danger)
+					end
+				end
+
+				if cfg.espTracers and root then
+					local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
+					local to = Vector2.new(screenPos.X, screenPos.Y)
+					local diff = to - origin
+					-- standing very close to (or inside) the target made
+					-- the tracer spin/flicker wildly: atan2 of a near-zero
+					-- on-screen vector is extremely sensitive to sub-pixel
+					-- jitter. Hide it instead of drawing a degenerate line
+					-- once either the world or on-screen distance collapses.
+					if onScreen and camDist > 3 and diff.Magnitude > 6 then
+						entry.tracer.Visible = true
+						entry.tracer.Size = UDim2.new(0, diff.Magnitude, 0, 2)
+						entry.tracer.Position = UDim2.new(0, origin.X, 0, origin.Y)
+						entry.tracer.Rotation = math.deg(math.atan2(diff.Y, diff.X))
+					else
+						entry.tracer.Visible = false
+					end
+				else
+					entry.tracer.Visible = false
+				end
+
+				-- Look/View/Facing Direction ESP: a short line + dot drawn
+				-- from the target's own screen position out toward where
+				-- their HumanoidRootPart is currently facing, independent of
+				-- whether Tracers (camera-to-target) is on.
+				if cfg.espFacing and root then
+					local facePos = root.Position + root.CFrame.LookVector * 3.5
+					local rootScreen, rootOnScreen = camera:WorldToViewportPoint(root.Position)
+					local faceScreen = camera:WorldToViewportPoint(facePos)
+					local a = Vector2.new(rootScreen.X, rootScreen.Y)
+					local b = Vector2.new(faceScreen.X, faceScreen.Y)
+					local faceDiff = b - a
+					if rootOnScreen and camDist > 3 and faceDiff.Magnitude > 4 then
+						entry.facingLine.Visible = true
+						entry.facingLine.Size = UDim2.new(0, faceDiff.Magnitude, 0, 2)
+						entry.facingLine.Position = UDim2.new(0, a.X, 0, a.Y)
+						entry.facingLine.Rotation = math.deg(math.atan2(faceDiff.Y, faceDiff.X))
+						entry.facingHead.Visible = true
+						entry.facingHead.Position = UDim2.new(0, b.X, 0, b.Y)
+					else
+						entry.facingLine.Visible = false
+						entry.facingHead.Visible = false
+					end
+				else
+					entry.facingLine.Visible = false
+					entry.facingHead.Visible = false
+				end
+			else
+				-- character mid-respawn: hide instead of leaving a frozen
+				-- tracer/label pointing at the last known position
+				entry.billboard.Enabled = false
+				entry.tracer.Visible = false
+				entry.facingLine.Visible = false
+				entry.facingHead.Visible = false
+			end
+		end
+	end
+end)
+
+-- ESP player join/leave/respawn
+connect(Players.PlayerAdded, function(p)
+	connect(p.CharacterAdded, function()
+		if cfg.espOn then
+			task.wait(0.4)
+			buildEspFor(p)
+		end
+	end)
+end)
+connect(Players.PlayerRemoving, function(p)
+	teardownEspFor(p)
+end)
+for _, p in ipairs(Players:GetPlayers()) do
+	connect(p.CharacterAdded, function()
+		if cfg.espOn then
+			task.wait(0.4)
+			teardownEspFor(p)
+			buildEspFor(p)
+		end
+	end)
+end
+
+-- Anti-AFK
+connect(player.Idled, function()
+	if cfg.antiAfk then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+-- Re-apply stats on respawn
+connect(player.CharacterAdded, function(char)
+	task.wait(0.2)
+	table.clear(noclipOriginalState) -- old character's parts are gone; stop tracking them
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = cfg.speed
+		hum.JumpPower = cfg.jumpPower
+	end
+end)
+
+-- FPS / ping counter
+do
+	local frames, acc = 0, 0
+	connect(RunService.RenderStepped, function(dt)
+		frames += 1
+		acc += dt
+		if acc >= 0.5 then
+			local fps = math.floor(frames / acc)
+			local ping = math.floor(player:GetNetworkPing() * 1000)
+			statsLabel.Text = string.format("FPS %d | %d ms", fps, ping)
+			frames, acc = 0, 0
+		end
+	end)
+end
+
+-- Minimize / close / menu toggle
+local minimized = false
+connect(minimizeBtn.MouseButton1Click, function()
+	minimized = not minimized
+	sidebar.Visible = not minimized
+	contentWrap.Visible = not minimized
+	main.Size = minimized and UDim2.new(0, WINDOW_W, 0, TITLE_BAR_H) or UDim2.new(0, WINDOW_W, 0, WINDOW_H)
+	minimizeBtn.Text = minimized and "+" or "–"
+end)
+
+connect(closeBtn.MouseButton1Click, clearMenu)
+connect(clearBtn.MouseButton1Click, clearMenu)
+
+connect(UserInputService.InputBegan, function(inp, gpe)
+	if gpe then return end
+	if inp.KeyCode == Enum.KeyCode.RightShift then
+		main.Visible = not main.Visible
+	end
+end)
+
+notify("VANTA Menu loaded")
+
+end) -- closes the buildOk/buildErr pcall opened right after section 2.5
+
+if not buildOk then
+	showEmergencyError(buildErr)
+end
